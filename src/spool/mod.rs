@@ -1210,52 +1210,6 @@ enum SampleStorage {
     Replay,
 }
 
-enum DecodedSpoolRecord {
-    Module(ModuleRecord),
-    Frame(FrameRecord),
-    Stack(StackNodeRecord),
-    Thread(ThreadRecord),
-    Sample(SampleRecord),
-    PythonRuntime(PythonRuntimeRecord),
-    DeactivateProcess(crate::Pid),
-    DeactivateModule(usize),
-}
-
-fn decode_spool_record(
-    reader: &mut MmapSpoolCursor,
-    modules: &[ModuleRecord],
-    frames_len: usize,
-    stack_nodes: &[StackNodeRecord],
-    threads: &[ThreadRecord],
-    last_timestamp_ns: &mut u64,
-) -> io::Result<Option<DecodedSpoolRecord>> {
-    let Some(tag) = reader.read_tag()? else {
-        return Ok(None);
-    };
-    Ok(Some(match tag {
-        REC_MODULE | REC_JIT_MODULE => {
-            DecodedSpoolRecord::Module(read_module_record(reader, modules.len(), tag)?)
-        }
-        REC_FRAME => DecodedSpoolRecord::Frame(read_frame(reader, modules, frames_len)?),
-        REC_STACK => DecodedSpoolRecord::Stack(read_stack_node(reader, stack_nodes, frames_len)?),
-        REC_THREAD => DecodedSpoolRecord::Thread(read_thread(reader, threads.len())?),
-        REC_SAMPLE => DecodedSpoolRecord::Sample(read_sample(
-            reader,
-            threads,
-            stack_nodes.len(),
-            last_timestamp_ns,
-        )?),
-        REC_PYTHON_RUNTIME => DecodedSpoolRecord::PythonRuntime(read_python_runtime(reader)?),
-        REC_MODULE_DEACTIVATE => DecodedSpoolRecord::DeactivateProcess(read_pid(reader)?),
-        REC_MODULE_DEACTIVATE_ONE => DecodedSpoolRecord::DeactivateModule(read_index_within(
-            reader,
-            modules.len(),
-            "module deactivation",
-        )?),
-        other => return Err(invalid_data(format!("unknown spool record tag {other}"))),
-    }))
-}
-
 fn open_spool(path: impl AsRef<Path>, sample_storage: SampleStorage) -> io::Result<OpenedSpool> {
     open_spool_with_range_limit(path, sample_storage, MAX_REPLAY_SAMPLE_RANGES)
 }
@@ -1291,9 +1245,6 @@ fn open_spool_with_range_limit(
     let mut first_sample_timestamp_ns = None;
     let mut last_timestamp_ns = 0_u64;
     let mut truncated_tail = false;
-    // Decode completed spools in place. Tail uses `DecodedSpoolRecord` to
-    // commit only complete records, but that extra dispatch is measurable
-    // when scanning an entire file at once.
     loop {
         let record_start = reader.position;
         let Some(tag) = reader.read_tag()? else {
