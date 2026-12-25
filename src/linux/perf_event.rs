@@ -51,6 +51,19 @@ pub struct PerfFrequencyLimit {
     pub max_frequency: u64,
 }
 
+pub(super) fn check_frequency(requested_frequency: u64, max_rate: Option<u64>) -> io::Result<()> {
+    if let Some(max_frequency) = max_rate.filter(|&max| requested_frequency > max) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            PerfFrequencyLimit {
+                requested_frequency,
+                max_frequency,
+            },
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Copy, Clone, PartialEq, Debug, Default)]
 pub(super) enum EventSource {
     HwCpuCycles,
@@ -200,7 +213,6 @@ impl PerfOptions {
         self.align_stack_size()?;
         let plan = self.ring_plan()?;
         let parser = Arc::new(self.record_parser());
-        self.validate()?;
         let (opened, ring) = open_ring_with_fallback(
             plan.requested_exp,
             plan.fallback_exp,
@@ -239,7 +251,6 @@ impl PerfOptions {
     }
 
     fn open_counter(&self) -> io::Result<OpenedCounter> {
-        self.validate()?;
         let plan = self.ring_plan()?;
         self.open_counter_with_page_exp(plan.requested_exp)
     }
@@ -266,6 +277,11 @@ impl PerfOptions {
             }
             Err(err) => Err(err),
         };
+        // The kernel can lower the limit between opens. Recheck it only
+        // after all errno-based fallbacks have failed.
+        if matches!(&opened, Err(err) if err.raw_os_error() == Some(libc::EINVAL)) {
+            check_frequency(self.frequency, crate::record::max_sample_rate().ok())?;
+        }
         // Every errno-based fallback has run; explain a pre-6.0 kernel's
         // EINVAL, then name the target for the caller.
         opened.map_err(|err| {
@@ -275,22 +291,6 @@ impl PerfOptions {
                 classify_open_error(err, lost_format_supported),
             )
         })
-    }
-
-    fn validate(&self) -> io::Result<()> {
-        if let Some(max_rate) = crate::record::max_sample_rate()
-            .ok()
-            .filter(|&r| self.frequency > r)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                PerfFrequencyLimit {
-                    requested_frequency: self.frequency,
-                    max_frequency: max_rate,
-                },
-            ));
-        }
-        Ok(())
     }
 
     fn open_counter_once(&self, opts: &Opts) -> io::Result<(Counter, bool)> {
