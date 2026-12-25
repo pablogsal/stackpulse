@@ -83,6 +83,9 @@ pub(crate) struct PerfSpoolWriter<W: Write> {
     kernel_module_ids: FxHashSet<u32>,
     next_frame_id: u32,
     stack_cache: FxHashMap<(u32, u32), u32>,
+    // The first 16 spool threads each keep their own root-to-leaf path.
+    // Later threads and deeper frames use the same interning tables directly.
+    paths: [Vec<(FrameRecord, u32)>; 16],
     thread_cache: FxHashMap<(i32, u64), u32>,
 }
 
@@ -152,6 +155,7 @@ impl<W: Write> PerfSpoolWriter<W> {
             kernel_module_ids: FxHashSet::default(),
             next_frame_id: 0,
             stack_cache: FxHashMap::default(),
+            paths: Default::default(),
             thread_cache: FxHashMap::default(),
             last_timestamp_ns: 0,
         };
@@ -165,6 +169,13 @@ impl<W: Write> PerfSpoolWriter<W> {
     #[cfg(any(test, feature = "bench-support"))]
     pub(crate) fn into_inner(self) -> W {
         self.writer.inner
+    }
+
+    fn invalidate_mapping_paths(&mut self) {
+        self.unpinned_frame_cache.clear();
+        for path in &mut self.paths {
+            path.clear();
+        }
     }
 
     pub(crate) fn write_module(&mut self, module: &ModuleRecord) -> io::Result<()> {
@@ -188,7 +199,7 @@ impl<W: Write> PerfSpoolWriter<W> {
         if let Some(symbols) = &module.jit_symbols {
             jit::write_symbols(&mut self.writer, symbols)?;
         }
-        self.unpinned_frame_cache.clear();
+        self.invalidate_mapping_paths();
         if module.is_kernel() {
             self.kernel_module_ids.insert(module.id);
             self.kernel_frame_cache.clear();
@@ -212,10 +223,15 @@ impl<W: Write> PerfSpoolWriter<W> {
             return Ok(None);
         }
         let delta = checked_sample_timestamp_delta(self.last_timestamp_ns, timestamp_ns)?;
-        let Some(stack_id) = self.intern_stack(frames)? else {
+        let thread = self.thread_cache.get(&(process_id, thread_id)).copied();
+        let slot = thread.map_or(self.thread_cache.len(), |id| id as usize);
+        let Some(stack_id) = self.intern_stack(slot, frames)? else {
             return Ok(None);
         };
-        let thread_id = self.intern_thread(process_id, thread_id)?;
+        let thread_id = match thread {
+            Some(id) => id,
+            None => self.write_thread(process_id, thread_id)?,
+        };
 
         self.writer.write_record(
             REC_SAMPLE,
@@ -242,14 +258,14 @@ impl<W: Write> PerfSpoolWriter<W> {
     pub(crate) fn write_module_deactivation(&mut self, process_id: i32) -> io::Result<()> {
         self.writer.write_all(&[REC_MODULE_DEACTIVATE])?;
         self.writer.write_varint(i64::from(process_id))?;
-        self.unpinned_frame_cache.clear();
+        self.invalidate_mapping_paths();
         Ok(())
     }
 
     pub(crate) fn write_module_deactivation_one(&mut self, module_id: u32) -> io::Result<()> {
         self.writer.write_all(&[REC_MODULE_DEACTIVATE_ONE])?;
         self.writer.write_varint(u64::from(module_id))?;
-        self.unpinned_frame_cache.clear();
+        self.invalidate_mapping_paths();
         if self.kernel_module_ids.remove(&module_id) {
             self.kernel_frame_cache.clear();
         }
@@ -272,11 +288,8 @@ impl<W: Write> PerfSpoolWriter<W> {
         self.writer.flush()
     }
 
-    fn intern_thread(&mut self, process_id: i32, thread_id: u64) -> io::Result<u32> {
+    fn write_thread(&mut self, process_id: i32, thread_id: u64) -> io::Result<u32> {
         let key = (process_id, thread_id);
-        if let Some(&id) = self.thread_cache.get(&key) {
-            return Ok(id);
-        }
         let id = next_spool_id(self.thread_cache.len(), "thread")?;
         self.writer.write_record(
             REC_THREAD,
@@ -324,29 +337,41 @@ impl<W: Write> PerfSpoolWriter<W> {
         Ok(id)
     }
 
-    fn intern_stack<I>(&mut self, frames: I) -> io::Result<Option<u32>>
+    fn intern_stack<I>(&mut self, slot: usize, frames: I) -> io::Result<Option<u32>>
     where
         I: IntoIterator<Item = FrameRecord>,
         I::IntoIter: DoubleEndedIterator,
     {
+        const MAX_CACHED_DEPTH: usize = 256;
         let mut prefix = NONE_U32;
-        for frame in frames.into_iter().rev() {
+        let mut frames = frames.into_iter().rev().peekable();
+        if let Some(path) = self.paths.get_mut(slot) {
+            for (depth, &(previous, id)) in path.iter().enumerate() {
+                if frames.next_if_eq(&previous).is_none() {
+                    path.truncate(depth);
+                    break;
+                }
+                prefix = id;
+            }
+        }
+        for frame in frames {
             let frame_id = self.intern_frame(&frame)?;
             let next_stack_id = self.stack_cache.len();
-            let entry = match self.stack_cache.entry((prefix, frame_id)) {
-                Entry::Occupied(entry) => {
-                    prefix = *entry.get();
-                    continue;
+            prefix = match self.stack_cache.entry((prefix, frame_id)) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let stack_id = next_spool_id(next_stack_id, "stack")?;
+                    self.writer.write_record(
+                        REC_STACK,
+                        (u64::from(stack_id), u64::from(prefix), u64::from(frame_id)),
+                    )?;
+                    entry.insert(stack_id);
+                    stack_id
                 }
-                Entry::Vacant(entry) => entry,
             };
-            let stack_id = next_spool_id(next_stack_id, "stack")?;
-            self.writer.write_record(
-                REC_STACK,
-                (u64::from(stack_id), u64::from(prefix), u64::from(frame_id)),
-            )?;
-            entry.insert(stack_id);
-            prefix = stack_id;
+            if slot < self.paths.len() && self.paths[slot].len() < MAX_CACHED_DEPTH {
+                self.paths[slot].push((frame, prefix));
+            }
         }
         Ok((prefix != NONE_U32).then_some(prefix))
     }
@@ -2040,8 +2065,40 @@ mod tests {
             kernel_module_ids: FxHashSet::default(),
             next_frame_id: 0,
             stack_cache: FxHashMap::default(),
+            paths: Default::default(),
             thread_cache: FxHashMap::default(),
         }
+    }
+
+    #[test]
+    fn path_reuse_preserves_stack_ids_and_bytes_across_caller_changes() {
+        let mut cached = writer();
+        let mut reference = writer();
+        for (time, path) in [
+            &[3, 2, 1][..],
+            &[3, 2, 1],
+            &[2, 1],
+            &[4, 2, 1],
+            &[4, 2, 5],
+            &[4, 2, 1],
+            &[],
+            &[1],
+            &[3, 2, 1],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reference.paths.iter_mut().for_each(Vec::clear);
+            let frames = path.iter().copied().map(frame);
+            let actual = cached
+                .write_sample_frames(time as u64, 7, 7, frames.clone())
+                .unwrap();
+            let expected = reference
+                .write_sample_frames(time as u64, 7, 7, frames)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(cached.into_inner(), reference.into_inner());
     }
 
     fn frame(abs_ip: u64) -> FrameRecord {
