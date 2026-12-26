@@ -122,8 +122,8 @@ pub(crate) fn executable_modules_from_maps(
     maps: &(impl AsRef<[u8]> + ?Sized),
 ) -> impl Iterator<Item = ModuleRecord> + '_ {
     let owner = crate::Pid::try_from(pid).ok().map(ModuleOwner::Process);
-    crate::proc_maps::parse_iter(maps)
-        .filter(|region| region.is_executable && !region.path.as_os_str().is_empty())
+    crate::proc_maps::executable_regions(maps)
+        .filter(|region| !region.path.as_os_str().is_empty())
         .filter_map(move |region| {
             Some(ModuleRecord {
                 jit_symbols: None,
