@@ -70,6 +70,15 @@ impl UnwindRegsX86_64 {
     }
 
     #[inline(always)]
+    pub(super) fn retain_callee_saved(&mut self) {
+        let mut mask = 0;
+        for reg in super::unwind_rule::DWARF_CALLEE_SAVED_REGISTERS {
+            mask |= Self::valid_reg_bit(reg);
+        }
+        self.valid_regs &= mask;
+    }
+
+    #[inline(always)]
     pub fn ip(&self) -> u64 {
         self.ip
     }

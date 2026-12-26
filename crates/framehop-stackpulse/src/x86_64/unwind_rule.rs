@@ -90,7 +90,7 @@ impl UnwindRuleX86_64 {
     /// row and follows the full DWARF evaluation in `x86_64::dwarf`: the caller's RBP stays
     /// unchanged when its slot cannot be read, and a CFA of RBP + 16 only has to advance the
     /// unwind rather than move the stack pointer up.
-    fn exec_impl<F>(
+    fn exec_impl<const KEEP_SAVED: bool, F>(
         self,
         is_first_frame: bool,
         from_dwarf_row: bool,
@@ -256,7 +256,11 @@ impl UnwindRuleX86_64 {
         if new_sp == sp && return_address == regs.ip() {
             return Err(Error::DidNotAdvance);
         }
-        regs.clear_non_frame_registers();
+        if KEEP_SAVED {
+            regs.retain_callee_saved();
+        } else {
+            regs.clear_non_frame_registers();
+        }
         for (reg, value) in restored_regs {
             regs.set(reg, value);
         }
@@ -289,7 +293,7 @@ impl UnwindRule for UnwindRuleX86_64 {
     where
         F: FnMut(u64) -> Result<u64, ()>,
     {
-        self.exec_impl(is_first_frame, false, regs, read_stack)
+        self.exec_impl::<false, _>(is_first_frame, false, regs, read_stack)
     }
 
     fn exec_with_dwarf_register_rules<F>(
@@ -302,8 +306,13 @@ impl UnwindRule for UnwindRuleX86_64 {
     where
         F: FnMut(u64) -> Result<u64, ()>,
     {
+        // A zero rule leaves every callee-saved register unchanged. Only a
+        // pop rule can overwrite their values while advancing the frame.
+        if register_rules == 0 && !matches!(self, Self::OffsetSpAndPopRegisters { .. }) {
+            return self.exec_impl::<true, _>(is_first_frame, true, regs, read_stack);
+        }
         let preserved = DWARF_CALLEE_SAVED_REGISTERS.map(|register| regs.get_if_set(register));
-        let return_address = self.exec_impl(is_first_frame, true, regs, read_stack)?;
+        let return_address = self.exec_impl::<false, _>(is_first_frame, true, regs, read_stack)?;
         if return_address.is_some() {
             let cfa = regs.sp();
             for (index, (register, value)) in DWARF_CALLEE_SAVED_REGISTERS
