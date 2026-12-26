@@ -11,8 +11,11 @@ use rustc_hash::FxHashSet;
 use crate::native_module::ExactImageStore;
 
 use super::{
-    decode_spool_record, invalid_data, next_source_id, record_error, DecodedSpoolRecord,
-    MmapSpoolCursor, ModuleOwner, SampleRecord, SpoolDefinitions, ThreadRecord,
+    invalid_data, next_source_id, read_frame, read_index_within, read_module_record, read_pid,
+    read_python_runtime, read_sample, read_stack_node, read_thread, record_error, MmapSpoolCursor,
+    ModuleOwner, SampleRecord, SpoolDefinitions, ThreadRecord, REC_FRAME, REC_JIT_MODULE,
+    REC_MODULE, REC_MODULE_DEACTIVATE, REC_MODULE_DEACTIVATE_ONE, REC_PYTHON_RUNTIME, REC_SAMPLE,
+    REC_STACK, REC_THREAD,
 };
 
 const MAX_BATCH_SAMPLES: usize = 16 * 1024;
@@ -330,90 +333,98 @@ impl Tail {
 
     fn parse_available(&mut self) -> io::Result<bool> {
         let mut cursor = MmapSpoolCursor::at_position(Arc::clone(&self.mmap), self.position);
-        loop {
-            let record_start = cursor.position;
-            let record = match decode_spool_record(
-                &mut cursor,
-                &self.definitions.modules,
-                self.definitions.frames.len(),
-                &self.definitions.stack_nodes,
-                &self.threads,
-                &mut self.last_timestamp_ns,
-            ) {
-                Ok(Some(record)) => record,
-                Ok(None) => break,
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && cursor.at_eof() => {
+        while let Some(tag) = cursor.read_tag()? {
+            if let Err(error) = self.read_record(tag, &mut cursor) {
+                if error.kind() == io::ErrorKind::UnexpectedEof && cursor.at_eof() {
                     break;
                 }
-                Err(error) => {
-                    let tag = cursor.mmap[record_start];
-                    return Err(record_error(error, tag, record_start));
-                }
-            };
-            let ends_batch = matches!(
-                &record,
-                DecodedSpoolRecord::DeactivateProcess(_) | DecodedSpoolRecord::DeactivateModule(_)
-            );
-            match record {
-                DecodedSpoolRecord::Module(module) => {
-                    let process = module.pid();
-                    let module_index = self.definitions.modules.len();
-                    self.kernel_mappings_changed |= module.is_kernel();
-                    self.definitions
-                        .frame_contexts
-                        .push_module(module_index, module.owner);
-                    self.definitions.modules.push(module);
-                    if let Some(process) = process {
-                        self.observe_process(process);
-                    }
-                }
-                DecodedSpoolRecord::Frame(frame) => {
-                    let module_limit = self.definitions.modules.len();
-                    self.definitions.frames.push(frame);
-                    self.definitions.frame_contexts.push_frame(module_limit);
-                }
-                DecodedSpoolRecord::Stack(stack) => self.definitions.stack_nodes.push(stack),
-                DecodedSpoolRecord::Thread(thread) => self.threads.push(thread),
-                DecodedSpoolRecord::Sample(sample) => {
-                    #[cfg(test)]
-                    self.first_sample_timestamp_ns
-                        .get_or_insert(sample.timestamp_ns);
-                    self.observe_process(sample.process_id);
-                    self.samples.push(sample);
-                }
-                DecodedSpoolRecord::PythonRuntime(record) => {
-                    self.observe_process(record.process_id);
-                }
-                DecodedSpoolRecord::DeactivateProcess(process_id) => {
-                    let definitions = &mut self.definitions;
-                    let retired = &mut self.retired_modules;
-                    definitions.frame_contexts.deactivate_owner(
-                        ModuleOwner::Process(process_id),
-                        definitions.frames.len(),
-                        |module_index| retired.push(definitions.modules[module_index].id),
-                    );
-                    self.observe_process(process_id);
-                    self.retired_processes.push(process_id);
-                }
-                DecodedSpoolRecord::DeactivateModule(module_id) => {
-                    let module = &self.definitions.modules[module_id];
-                    let process = module.pid();
-                    self.retired_modules.push(module.id);
-                    self.kernel_mappings_changed |= module.is_kernel();
-                    self.definitions
-                        .frame_contexts
-                        .deactivate_module(module_id, self.definitions.frames.len());
-                    if let Some(process) = process {
-                        self.observe_process(process);
-                    }
-                }
+                return Err(record_error(error, tag, self.position));
             }
             self.position = cursor.position;
-            if self.samples.len() == MAX_BATCH_SAMPLES || ends_batch {
+            if self.samples.len() == MAX_BATCH_SAMPLES
+                || matches!(tag, REC_MODULE_DEACTIVATE | REC_MODULE_DEACTIVATE_ONE)
+            {
                 return Ok(self.position < self.mmap.len());
             }
         }
         Ok(false)
+    }
+
+    // Decode each record completely before changing the tail. A partial record
+    // will be retried from its tag after the next publication.
+    fn read_record(&mut self, tag: u8, cursor: &mut MmapSpoolCursor) -> io::Result<()> {
+        let definitions = &mut self.definitions;
+        match tag {
+            REC_MODULE | REC_JIT_MODULE => {
+                let module_index = definitions.modules.len();
+                let module = read_module_record(cursor, module_index, tag)?;
+                let process = module.pid();
+                self.kernel_mappings_changed |= module.is_kernel();
+                definitions
+                    .frame_contexts
+                    .push_module(module_index, module.owner);
+                definitions.modules.push(module);
+                if let Some(process) = process {
+                    self.observe_process(process);
+                }
+            }
+            REC_FRAME => {
+                let frame = read_frame(cursor, &definitions.modules, definitions.frames.len())?;
+                let module_limit = definitions.modules.len();
+                definitions.frames.push(frame);
+                definitions.frame_contexts.push_frame(module_limit);
+            }
+            REC_STACK => {
+                let stack =
+                    read_stack_node(cursor, &definitions.stack_nodes, definitions.frames.len())?;
+                definitions.stack_nodes.push(stack);
+            }
+            REC_THREAD => self.threads.push(read_thread(cursor, self.threads.len())?),
+            REC_SAMPLE => {
+                let sample = read_sample(
+                    cursor,
+                    &self.threads,
+                    definitions.stack_nodes.len(),
+                    &mut self.last_timestamp_ns,
+                )?;
+                #[cfg(test)]
+                self.first_sample_timestamp_ns
+                    .get_or_insert(sample.timestamp_ns);
+                self.observe_process(sample.process_id);
+                self.samples.push(sample);
+            }
+            REC_PYTHON_RUNTIME => {
+                let record = read_python_runtime(cursor)?;
+                self.observe_process(record.process_id);
+            }
+            REC_MODULE_DEACTIVATE => {
+                let process_id = read_pid(cursor)?;
+                let retired = &mut self.retired_modules;
+                definitions.frame_contexts.deactivate_owner(
+                    ModuleOwner::Process(process_id),
+                    definitions.frames.len(),
+                    |module_index| retired.push(definitions.modules[module_index].id),
+                );
+                self.observe_process(process_id);
+                self.retired_processes.push(process_id);
+            }
+            REC_MODULE_DEACTIVATE_ONE => {
+                let module_id =
+                    read_index_within(cursor, definitions.modules.len(), "module deactivation")?;
+                let module = &definitions.modules[module_id];
+                let process = module.pid();
+                self.retired_modules.push(module.id);
+                self.kernel_mappings_changed |= module.is_kernel();
+                definitions
+                    .frame_contexts
+                    .deactivate_module(module_id, definitions.frames.len());
+                if let Some(process) = process {
+                    self.observe_process(process);
+                }
+            }
+            other => return Err(invalid_data(format!("unknown spool record tag {other}"))),
+        }
+        Ok(())
     }
 }
 
@@ -625,6 +636,7 @@ mod tests {
         let dir = TempDir::new("tail-partial-sample");
         let path = dir.path().join("recording.spool");
         let mut writer = PerfSpoolWriter::from_writer(Vec::new(), 0, 10).unwrap();
+        let header_len = writer.position() as usize;
         writer
             .write_sample_frames(
                 1_000,
@@ -639,17 +651,17 @@ mod tests {
             )
             .unwrap();
         let bytes = writer.into_inner();
-        let split = bytes.len() - 1;
-        std::fs::write(&path, &bytes[..split]).unwrap();
+        std::fs::write(&path, &bytes[..header_len]).unwrap();
 
         let mut tail = Tail::open(&path).unwrap();
-        assert!(tail.poll().unwrap().raw_samples().is_empty());
         let mut append = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
             .unwrap();
-        append.write_all(&bytes[split..]).unwrap();
-        append.flush().unwrap();
+        for &byte in &bytes[header_len..] {
+            assert!(tail.poll().unwrap().raw_samples().is_empty());
+            append.write_all(&[byte]).unwrap();
+        }
         {
             let batch = tail.poll().unwrap();
             let mut stacks = batch.samples();
