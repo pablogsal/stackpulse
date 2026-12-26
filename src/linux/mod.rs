@@ -2369,15 +2369,28 @@ fn record_prepared_sample_input<W: std::io::Write>(
     let stack_id = {
         let modules = &mut *ctx.modules;
         let summary = &mut *ctx.summary;
-        ctx.writer.write_sample_frames(
-            meta.timestamp_ns,
-            pid,
-            meta.tid,
-            ctx.stack_scratch
-                .iter()
-                .copied()
-                .map(|frame| resolve_stack_frame(unwinder, modules, summary, pid, frame)),
-        )
+        if unwinder.has_jit_frames() {
+            ctx.writer.write_sample_frames(
+                meta.timestamp_ns,
+                pid,
+                meta.tid,
+                ctx.stack_scratch
+                    .iter()
+                    .copied()
+                    .map(|frame| resolve_stack_frame(unwinder, modules, summary, pid, frame)),
+            )
+        } else {
+            ctx.writer.write_sample_addresses(
+                meta.timestamp_ns,
+                pid,
+                meta.tid,
+                ctx.stack_scratch
+                    .iter()
+                    .copied()
+                    .map(|frame| frame_address(summary, frame)),
+                modules,
+            )
+        }
     };
     match stack_id? {
         None => bump(&mut ctx.summary.empty_stack_samples),
@@ -2497,15 +2510,22 @@ fn resolve_stack_frame(
     process_id: i32,
     frame: StackFrame,
 ) -> FrameRecord {
-    let (address, mode) = match frame {
-        StackFrame::InstructionPointer(address, mode) => (address, mode),
-        StackFrame::ReturnAddress(address, mode) => (address.saturating_sub(1), mode),
+    let (address, mode) = frame_address(summary, frame);
+    if mode == FrameMode::TruncatedStackMarker {
+        return FrameRecord::truncated_stack_marker();
+    }
+    unwinder.resolve_frame(process_id, address, mode, modules)
+}
+
+fn frame_address(summary: &mut RecordingSummary, frame: StackFrame) -> (u64, FrameMode) {
+    match frame {
+        StackFrame::InstructionPointer(address, mode) => (address, frame_mode(mode)),
+        StackFrame::ReturnAddress(address, mode) => (address.saturating_sub(1), frame_mode(mode)),
         StackFrame::TruncatedStackMarker => {
             summary.truncated_frame_markers = summary.truncated_frame_markers.saturating_add(1);
-            return FrameRecord::truncated_stack_marker();
+            (0, FrameMode::TruncatedStackMarker)
         }
-    };
-    unwinder.resolve_frame(process_id, address, frame_mode(mode), modules)
+    }
 }
 
 fn frame_mode(mode: StackMode) -> FrameMode {
