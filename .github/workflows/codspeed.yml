@@ -57,7 +57,7 @@ jobs:
         run: cargo codspeed build --features bench-support
 
       - name: Run benchmarks
-        uses: CodSpeedHQ/action@821a40cd6c80e3cfe387caf55668287addd808da # v5.5.0
+        uses: CodSpeedHQ/action@3035313c2eadbc2a714709ef24bffd2f82b9c469 # v5.8.2
         with:
           mode: simulation
           run: cargo codspeed run
