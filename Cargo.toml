@@ -48,7 +48,7 @@ stackpulse-jit = { path = "crates/stackpulse-jit", version = "0.1.1" }
 tokio = { version = "1.38", features = ["rt", "io-util", "sync", "time", "net"], optional = true }
 tracing = "0.1"
 thiserror = "2.0.20"
-wholesym = { version = "0.8.1", optional = true }
+wholesym = { package = "wholesym-stackpulse", version = "0.2.0", features = ["api"], optional = true }
 
 [features]
 default = ["builtin-wholesym"]
