@@ -12,8 +12,8 @@ use super::attach::{read_thread_group_id, StoppedProcess};
 use super::checked_loss_sum;
 use super::cpu::online_cpu_ids;
 use super::perf_event::{
-    is_ring_budget_error, minimum_ring_bytes, EventRef, EventSource, OutputRing, Perf, PerfOptions,
-    TaskInheritance,
+    check_frequency, is_ring_budget_error, minimum_ring_bytes, EventRef, EventSource, OutputRing,
+    Perf, PerfOptions, TaskInheritance,
 };
 use crate::state::ProcessHandle;
 
@@ -284,7 +284,6 @@ impl PerfGroup {
                 "cannot stop the recording process while attaching to itself",
             ));
         }
-        let frequency = frequency_for_mode(self.frequency, frequency_mode);
         let (stopped_process, threads) = if attach_mode == AttachMode::StopWhileAttaching {
             let (stopped, threads) = StoppedProcess::new(process.try_clone()?)?;
             (Some(stopped), threads)
@@ -293,6 +292,7 @@ impl PerfGroup {
         };
         let result = (|| {
             let cpu_ids = online_cpu_ids()?;
+            let frequency = frequency_for_mode(self.frequency, frequency_mode)?;
             let cpu_count = cpu_ids.len();
             // Match perf's mmap topology: the first sampling counter on each CPU
             // owns the ring and every other same-CPU counter redirects into it.
@@ -402,7 +402,7 @@ impl PerfGroup {
         }
         let cpu_ids = online_cpu_ids()?;
         let cpu_count = cpu_ids.len();
-        let frequency = frequency_for_mode(self.frequency, FrequencyMode::ClampToKernelMax);
+        let frequency = frequency_for_mode(self.frequency, FrequencyMode::ClampToKernelMax)?;
         let mut pending = self.pending_events();
         pending
             .perfs
@@ -459,7 +459,7 @@ impl PerfGroup {
 
             if cpu_ids.is_empty() {
                 cpu_ids = online_cpu_ids()?;
-                frequency = frequency_for_mode(self.frequency, FrequencyMode::ClampToKernelMax);
+                frequency = frequency_for_mode(self.frequency, FrequencyMode::ClampToKernelMax)?;
                 pending
                     .perfs
                     .reserve(cpu_ids.len().saturating_mul(thread_forks.len()));
@@ -1181,8 +1181,12 @@ fn drain_output_ring<C: EventConsumer>(ring: &mut OutputRing, consumer: &mut C) 
     Ok(())
 }
 
-fn frequency_for_mode(frequency: u32, mode: FrequencyMode) -> u64 {
-    frequency_for_kernel_max(frequency, mode, crate::record::max_sample_rate().ok())
+fn frequency_for_mode(frequency: u32, mode: FrequencyMode) -> io::Result<u64> {
+    // All counters in this batch share one rate. Every open also checks it in the kernel.
+    let max_rate = crate::record::max_sample_rate().ok();
+    let selected = frequency_for_kernel_max(frequency, mode, max_rate);
+    check_frequency(selected, max_rate)?;
+    Ok(selected)
 }
 
 fn frequency_for_kernel_max(frequency: u32, mode: FrequencyMode, max_rate: Option<u64>) -> u64 {
@@ -1985,6 +1989,20 @@ mod tests {
         group.inherit_child_processes = true;
 
         assert_eq!(group.task_inheritance(), TaskInheritance::Children);
+    }
+
+    #[test]
+    fn explicit_rate_reports_the_kernel_limit() {
+        let err = check_frequency(123, Some(50)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let limit = err
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<crate::record::PerfFrequencyLimit>()
+            .unwrap();
+        assert_eq!((limit.requested_frequency, limit.max_frequency), (123, 50));
+        assert!(check_frequency(50, Some(50)).is_ok());
+        assert!(check_frequency(123, None).is_ok());
     }
 
     #[test]

@@ -20,6 +20,8 @@ use wholesym::{
 
 use rustc_hash::FxHashSet;
 #[cfg(feature = "builtin-wholesym")]
+use std::borrow::Cow;
+#[cfg(feature = "builtin-wholesym")]
 use std::cell::RefCell;
 #[cfg(feature = "builtin-wholesym")]
 use std::collections::{HashMap, HashSet};
@@ -829,7 +831,7 @@ fn build_symbol_manager_config<'a>(
         config = config.redirect_path_for_testing(source.clone(), dest.clone());
     }
     for dir in debug_dirs {
-        config = config.extra_symbols_directory(dir.clone());
+        config = config.extra_symbol_directory(dir.clone());
     }
     #[cfg(feature = "debuginfod")]
     if std::env::var_os("DEBUGINFOD_URLS").is_some() {
@@ -1005,18 +1007,24 @@ impl SymbolStrings {
 }
 
 #[cfg(feature = "builtin-wholesym")]
-fn build_native_symbols_from_wholesym_parts(
-    symbol_name: String,
-    frames: Option<Vec<wholesym::FrameDebugInfo>>,
+struct ResolvedFrame<'a> {
+    function: Option<Cow<'a, str>>,
+    file_path: Option<wholesym::SourceFilePath<'a>>,
+    line_number: Option<u32>,
+}
+
+#[cfg(feature = "builtin-wholesym")]
+fn build_native_symbols_from_wholesym_parts<'a>(
+    symbol_name: impl Fn() -> Cow<'a, str>,
+    frames: impl ExactSizeIterator<Item = ResolvedFrame<'a>>,
     strings: &mut SymbolStrings,
     module: &Rc<str>,
     function_offset: u64,
     is_python_runtime: bool,
 ) -> NativeSymbols {
-    let frames = frames.unwrap_or_default();
-    if frames.is_empty() {
+    if frames.len() == 0 {
         return build_native_symbol(
-            strings.intern(&symbol_name),
+            strings.intern(&symbol_name()),
             SourceLocation::default(),
             module,
             function_offset,
@@ -1026,7 +1034,6 @@ fn build_native_symbols_from_wholesym_parts(
     }
     let mut fallback_name = None;
     frames
-        .into_iter()
         .map(|frame| {
             let file = frame
                 .file_path
@@ -1041,7 +1048,7 @@ fn build_native_symbols_from_wholesym_parts(
             let name = match frame.function {
                 Some(function) => strings.intern(&function),
                 None => {
-                    Rc::clone(fallback_name.get_or_insert_with(|| strings.intern(&symbol_name)))
+                    Rc::clone(fallback_name.get_or_insert_with(|| strings.intern(&symbol_name())))
                 }
             };
             build_native_symbol(name, source, module, function_offset, is_python_runtime)
@@ -1127,8 +1134,20 @@ impl SymbolizerWrapper {
         // symbol.address is the function start in the same relative space as
         // module_offset, so this is the documented within-function offset.
         let function_offset = module_offset.saturating_sub(u64::from(addr_info.symbol.address));
+        let frames = frames
+            .unwrap_or_default()
+            .into_iter()
+            .map(|frame| ResolvedFrame {
+                function: frame
+                    .function
+                    .map(|name| symbol_map.resolve_function_name(name)),
+                file_path: frame
+                    .file_path
+                    .map(|path| symbol_map.resolve_source_file_path(path)),
+                line_number: frame.line_number,
+            });
         Some(build_native_symbols_from_wholesym_parts(
-            addr_info.symbol.name,
+            || symbol_map.resolve_symbol_name(addr_info.symbol.name),
             frames,
             self.image_strings.entry(image).or_default(),
             module_rc,
@@ -1252,10 +1271,10 @@ mod tests {
     fn wholesym_conversion_preserves_missing_names_and_inline_metadata() {
         let module = Rc::<str>::from("libpython.so");
         let fallback = "_PyEval_EvalFrameDefault";
-        for frames in [None, Some(Vec::new())] {
+        {
             let symbols = build_native_symbols_from_wholesym_parts(
-                fallback.into(),
-                frames,
+                || Cow::Borrowed(fallback),
+                std::iter::empty(),
                 &mut SymbolStrings::default(),
                 &module,
                 17,
@@ -1276,15 +1295,14 @@ mod tests {
             let frames = functions
                 .iter()
                 .enumerate()
-                .map(|(index, function)| wholesym::FrameDebugInfo {
-                    function: function.map(str::to_owned),
-                    file_path: Some(wholesym::SourceFilePath::new("/src/eval.c".into(), None)),
+                .map(|(index, function)| ResolvedFrame {
+                    function: function.map(Cow::Borrowed),
+                    file_path: Some(wholesym::SourceFilePath::RawPath("/src/eval.c".into())),
                     line_number: Some(10 + index as u32),
-                })
-                .collect();
+                });
             let symbols = build_native_symbols_from_wholesym_parts(
-                fallback.into(),
-                Some(frames),
+                || Cow::Borrowed(fallback),
+                frames,
                 &mut SymbolStrings::default(),
                 &module,
                 17,

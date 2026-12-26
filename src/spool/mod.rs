@@ -1,5 +1,6 @@
 use std::collections::hash_map::Entry;
 use std::fs::{File, OpenOptions};
+use std::hash::BuildHasher;
 #[cfg(any(test, feature = "bench-support"))]
 use std::io::BufWriter;
 use std::io::{self, Read, Write};
@@ -13,7 +14,7 @@ use std::sync::Arc;
 
 use integer_encoding::{VarInt, VarIntReader, VarIntWriter};
 use memmap2::Mmap;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 mod jit;
 mod live;
@@ -49,11 +50,6 @@ const REC_MODULE_DEACTIVATE: u8 = 7;
 const REC_MODULE_DEACTIVATE_ONE: u8 = 8;
 const REC_JIT_MODULE: u8 = 9;
 const MAX_REPLAY_SAMPLE_RANGES: usize = 512 * 1024;
-// These caches only avoid duplicate definitions. Readers retain every emitted
-// definition, so a cache miss can safely assign a fresh, increasing id.
-const MAX_FRAME_CACHE_ENTRIES: usize = 64 * 1024;
-const MAX_STACK_CACHE_ENTRIES: usize = 256 * 1024;
-const MAX_THREAD_CACHE_ENTRIES: usize = 16 * 1024;
 static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_source_id() -> u64 {
@@ -71,12 +67,24 @@ struct StackNodeRecord {
     depth: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FrameKey {
+    Resolved(FrameRecord),
+    Address(i32, u64, FrameMode),
+}
+
+#[derive(Default)]
+struct CachedPath {
+    root_hash: u64,
+    frames: Vec<(FrameKey, u32)>,
+}
+
 pub(crate) struct PerfSpoolWriter<W: Write> {
     writer: SpoolOutput<W>,
     last_timestamp_ns: u64,
     // Frames pinned to a module id resolve through that id on the read side
-    // regardless of surrounding module records, so their cache can be reused
-    // across module changes. Unpinned frames are resolved against the module
+    // regardless of surrounding module records, so they are interned once for
+    // the whole recording. Unpinned frames are resolved against the module
     // set visible at their position in the file, so their cache must be
     // dropped whenever that set changes (write_module / deactivation).
     // Keyed by the compact on-disk frame encoding. Unpinned kernel frames only
@@ -88,9 +96,8 @@ pub(crate) struct PerfSpoolWriter<W: Write> {
     kernel_module_ids: FxHashSet<u32>,
     next_frame_id: u32,
     stack_cache: FxHashMap<(u32, u32), u32>,
-    next_stack_id: u32,
+    paths: [CachedPath; 128],
     thread_cache: FxHashMap<(i32, u64), u32>,
-    next_thread_id: u32,
 }
 
 #[cfg(any(test, feature = "bench-support"))]
@@ -159,9 +166,8 @@ impl<W: Write> PerfSpoolWriter<W> {
             kernel_module_ids: FxHashSet::default(),
             next_frame_id: 0,
             stack_cache: FxHashMap::default(),
-            next_stack_id: 0,
+            paths: std::array::from_fn(|_| CachedPath::default()),
             thread_cache: FxHashMap::default(),
-            next_thread_id: 0,
             last_timestamp_ns: 0,
         };
         writer.writer.write_all(CURRENT_MAGIC)?;
@@ -174,6 +180,13 @@ impl<W: Write> PerfSpoolWriter<W> {
     #[cfg(any(test, feature = "bench-support"))]
     pub(crate) fn into_inner(self) -> W {
         self.writer.inner
+    }
+
+    fn invalidate_mapping_paths(&mut self) {
+        self.unpinned_frame_cache.clear();
+        for path in &mut self.paths {
+            path.frames.clear();
+        }
     }
 
     pub(crate) fn write_module(&mut self, module: &ModuleRecord) -> io::Result<()> {
@@ -197,7 +210,7 @@ impl<W: Write> PerfSpoolWriter<W> {
         if let Some(symbols) = &module.jit_symbols {
             jit::write_symbols(&mut self.writer, symbols)?;
         }
-        self.unpinned_frame_cache.clear();
+        self.invalidate_mapping_paths();
         if module.is_kernel() {
             self.kernel_module_ids.insert(module.id);
             self.kernel_frame_cache.clear();
@@ -216,12 +229,54 @@ impl<W: Write> PerfSpoolWriter<W> {
         I: IntoIterator<Item = FrameRecord>,
         I::IntoIter: DoubleEndedIterator,
     {
-        let mut frames = frames.into_iter().peekable();
+        self.write_sample_by(
+            timestamp_ns,
+            process_id,
+            thread_id,
+            frames.into_iter(),
+            FrameKey::Resolved,
+            std::convert::identity,
+        )
+    }
+
+    /// A process's ordinary mappings are stable until a mapping record clears
+    /// the paths. Supply resolved frames instead while JIT code is registered.
+    pub(crate) fn write_sample_addresses(
+        &mut self,
+        timestamp_ns: u64,
+        process_id: i32,
+        thread_id: u64,
+        frames: impl DoubleEndedIterator<Item = (u64, FrameMode)>,
+        modules: &mut ModuleTable,
+    ) -> io::Result<Option<u32>> {
+        self.write_sample_by(
+            timestamp_ns,
+            process_id,
+            thread_id,
+            frames,
+            |(ip, mode)| FrameKey::Address(process_id, ip, mode),
+            |(ip, mode)| match mode {
+                FrameMode::TruncatedStackMarker => FrameRecord::truncated_stack_marker(),
+                _ => modules.resolve_frame(process_id, ip, mode),
+            },
+        )
+    }
+
+    fn write_sample_by<F: Copy>(
+        &mut self,
+        timestamp_ns: u64,
+        process_id: i32,
+        thread_id: u64,
+        frames: impl DoubleEndedIterator<Item = F>,
+        key: impl Fn(F) -> FrameKey,
+        resolve: impl FnMut(F) -> FrameRecord,
+    ) -> io::Result<Option<u32>> {
+        let mut frames = frames.peekable();
         if frames.peek().is_none() {
             return Ok(None);
         }
         let delta = checked_sample_timestamp_delta(self.last_timestamp_ns, timestamp_ns)?;
-        let Some(stack_id) = self.intern_stack(frames)? else {
+        let Some(stack_id) = self.intern_stack(thread_id, frames, key, resolve)? else {
             return Ok(None);
         };
         let thread_id = self.intern_thread(process_id, thread_id)?;
@@ -251,14 +306,14 @@ impl<W: Write> PerfSpoolWriter<W> {
     pub(crate) fn write_module_deactivation(&mut self, process_id: i32) -> io::Result<()> {
         self.writer.write_all(&[REC_MODULE_DEACTIVATE])?;
         self.writer.write_varint(i64::from(process_id))?;
-        self.unpinned_frame_cache.clear();
+        self.invalidate_mapping_paths();
         Ok(())
     }
 
     pub(crate) fn write_module_deactivation_one(&mut self, module_id: u32) -> io::Result<()> {
         self.writer.write_all(&[REC_MODULE_DEACTIVATE_ONE])?;
         self.writer.write_varint(u64::from(module_id))?;
-        self.unpinned_frame_cache.clear();
+        self.invalidate_mapping_paths();
         if self.kernel_module_ids.remove(&module_id) {
             self.kernel_frame_cache.clear();
         }
@@ -283,24 +338,15 @@ impl<W: Write> PerfSpoolWriter<W> {
 
     fn intern_thread(&mut self, process_id: i32, thread_id: u64) -> io::Result<u32> {
         let key = (process_id, thread_id);
-        let at_capacity = self.thread_cache.len() >= MAX_THREAD_CACHE_ENTRIES;
-        let entry = match self.thread_cache.entry(key) {
-            Entry::Occupied(entry) => return Ok(*entry.get()),
-            Entry::Vacant(entry) => entry,
-        };
-        let id = next_spool_id(self.next_thread_id as usize, "thread")?;
+        if let Some(&id) = self.thread_cache.get(&key) {
+            return Ok(id);
+        }
+        let id = next_spool_id(self.thread_cache.len(), "thread")?;
         self.writer.write_record(
             REC_THREAD,
             (u64::from(id), i64::from(process_id), thread_id),
         )?;
-        if at_capacity {
-            let key = entry.into_key();
-            self.thread_cache.clear();
-            self.thread_cache.insert(key, id);
-        } else {
-            entry.insert(id);
-        }
-        self.next_thread_id += 1;
+        self.thread_cache.insert(key, id);
         Ok(id)
     }
 
@@ -325,7 +371,6 @@ impl<W: Write> PerfSpoolWriter<W> {
         // Readers rebuild a frame from its encoding alone, so frames that
         // encode identically are the same frame to every reader.
         let key = compact_frame(frame)?;
-        let at_capacity = cache.len() >= MAX_FRAME_CACHE_ENTRIES;
         let entry = match cache.entry(key) {
             Entry::Occupied(entry) => return Ok(*entry.get()),
             Entry::Vacant(entry) => entry,
@@ -336,50 +381,60 @@ impl<W: Write> PerfSpoolWriter<W> {
         }
         let (tag, address) = key;
         writer.write_record(REC_FRAME, (u64::from(id), tag, address))?;
-        if at_capacity {
-            let key = entry.into_key();
-            cache.clear();
-            cache.insert(key, id);
-        } else {
-            entry.insert(id);
-        }
+        entry.insert(id);
         *next_frame_id = next_frame_id
             .checked_add(1)
             .ok_or_else(|| invalid_input("frame id space exhausted"))?;
         Ok(id)
     }
 
-    fn intern_stack<I>(&mut self, frames: I) -> io::Result<Option<u32>>
-    where
-        I: IntoIterator<Item = FrameRecord>,
-        I::IntoIter: DoubleEndedIterator,
-    {
+    fn intern_stack<F: Copy>(
+        &mut self,
+        thread_id: u64,
+        frames: impl DoubleEndedIterator<Item = F>,
+        key: impl Fn(F) -> FrameKey,
+        mut resolve: impl FnMut(F) -> FrameRecord,
+    ) -> io::Result<Option<u32>> {
+        const MAX_CACHED_DEPTH: usize = 256;
         let mut prefix = NONE_U32;
-        for frame in frames.into_iter().rev() {
-            let frame_id = self.intern_frame(&frame)?;
-            let key = (prefix, frame_id);
-            let at_capacity = self.stack_cache.len() >= MAX_STACK_CACHE_ENTRIES;
-            let entry = match self.stack_cache.entry(key) {
-                Entry::Occupied(entry) => {
-                    prefix = *entry.get();
-                    continue;
-                }
-                Entry::Vacant(entry) => entry,
-            };
-            let stack_id = next_spool_id(self.next_stack_id as usize, "stack")?;
-            self.writer.write_record(
-                REC_STACK,
-                (u64::from(stack_id), u64::from(prefix), u64::from(frame_id)),
-            )?;
-            if at_capacity {
-                let key = entry.into_key();
-                self.stack_cache.clear();
-                self.stack_cache.insert(key, stack_id);
-            } else {
-                entry.insert(stack_id);
+        let mut frames = frames.rev().peekable();
+        let Some(root) = frames.peek() else {
+            return Ok(None);
+        };
+        // Threads can share a root but have different callers above it.
+        // Wait for the same thread and root hash before allocating a path.
+        // Only exact frame matches can reuse stack IDs.
+        let root_hash = FxBuildHasher.hash_one((thread_id, key(*root)));
+        let slot = root_hash as usize % self.paths.len();
+        let path = &mut self.paths[slot];
+        let remember = path.root_hash == root_hash;
+        path.root_hash = root_hash;
+        for (depth, &(previous, id)) in path.frames.iter().enumerate() {
+            if frames.next_if(|frame| key(*frame) == previous).is_none() {
+                path.frames.truncate(depth);
+                break;
             }
-            self.next_stack_id += 1;
-            prefix = stack_id;
+            prefix = id;
+        }
+        for input in frames {
+            let frame = resolve(input);
+            let frame_id = self.intern_frame(&frame)?;
+            let next_stack_id = self.stack_cache.len();
+            prefix = match self.stack_cache.entry((prefix, frame_id)) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let stack_id = next_spool_id(next_stack_id, "stack")?;
+                    self.writer.write_record(
+                        REC_STACK,
+                        (u64::from(stack_id), u64::from(prefix), u64::from(frame_id)),
+                    )?;
+                    entry.insert(stack_id);
+                    stack_id
+                }
+            };
+            if remember && self.paths[slot].frames.len() < MAX_CACHED_DEPTH {
+                self.paths[slot].frames.push((key(input), prefix));
+            }
         }
         Ok((prefix != NONE_U32).then_some(prefix))
     }
@@ -1243,52 +1298,6 @@ enum SampleStorage {
     Replay,
 }
 
-enum DecodedSpoolRecord {
-    Module(ModuleRecord),
-    Frame(FrameRecord),
-    Stack(StackNodeRecord),
-    Thread(ThreadRecord),
-    Sample(SampleRecord),
-    PythonRuntime(PythonRuntimeRecord),
-    DeactivateProcess(crate::Pid),
-    DeactivateModule(usize),
-}
-
-fn decode_spool_record(
-    reader: &mut MmapSpoolCursor,
-    modules: &[ModuleRecord],
-    frames_len: usize,
-    stack_nodes: &[StackNodeRecord],
-    threads: &[ThreadRecord],
-    last_timestamp_ns: &mut u64,
-) -> io::Result<Option<DecodedSpoolRecord>> {
-    let Some(tag) = reader.read_tag()? else {
-        return Ok(None);
-    };
-    Ok(Some(match tag {
-        REC_MODULE | REC_JIT_MODULE => {
-            DecodedSpoolRecord::Module(read_module_record(reader, modules.len(), tag)?)
-        }
-        REC_FRAME => DecodedSpoolRecord::Frame(read_frame(reader, modules, frames_len)?),
-        REC_STACK => DecodedSpoolRecord::Stack(read_stack_node(reader, stack_nodes, frames_len)?),
-        REC_THREAD => DecodedSpoolRecord::Thread(read_thread(reader, threads.len())?),
-        REC_SAMPLE => DecodedSpoolRecord::Sample(read_sample(
-            reader,
-            threads,
-            stack_nodes.len(),
-            last_timestamp_ns,
-        )?),
-        REC_PYTHON_RUNTIME => DecodedSpoolRecord::PythonRuntime(read_python_runtime(reader)?),
-        REC_MODULE_DEACTIVATE => DecodedSpoolRecord::DeactivateProcess(read_pid(reader)?),
-        REC_MODULE_DEACTIVATE_ONE => DecodedSpoolRecord::DeactivateModule(read_index_within(
-            reader,
-            modules.len(),
-            "module deactivation",
-        )?),
-        other => return Err(invalid_data(format!("unknown spool record tag {other}"))),
-    }))
-}
-
 fn open_spool(path: impl AsRef<Path>, sample_storage: SampleStorage) -> io::Result<OpenedSpool> {
     open_spool_with_range_limit(path, sample_storage, MAX_REPLAY_SAMPLE_RANGES)
 }
@@ -1324,9 +1333,6 @@ fn open_spool_with_range_limit(
     let mut first_sample_timestamp_ns = None;
     let mut last_timestamp_ns = 0_u64;
     let mut truncated_tail = false;
-    // Decode completed spools in place. Tail uses `DecodedSpoolRecord` to
-    // commit only complete records, but that extra dispatch is measurable
-    // when scanning an entire file at once.
     loop {
         let record_start = reader.position;
         let Some(tag) = reader.read_tag()? else {
@@ -2073,10 +2079,76 @@ mod tests {
             kernel_module_ids: FxHashSet::default(),
             next_frame_id: 0,
             stack_cache: FxHashMap::default(),
-            next_stack_id: 0,
+            paths: std::array::from_fn(|_| CachedPath::default()),
             thread_cache: FxHashMap::default(),
-            next_thread_id: 0,
         }
+    }
+
+    #[test]
+    fn path_reuse_preserves_stack_ids_and_bytes_across_caller_changes() {
+        let mut cached = writer();
+        let mut reference = writer();
+        let mut time = 0;
+        for step in 0..4 {
+            for spool in [&mut cached, &mut reference] {
+                match step {
+                    1 => spool
+                        .write_module(&module(7, 1, 10, "/new", false))
+                        .unwrap(),
+                    2 => spool.write_module_deactivation_one(0).unwrap(),
+                    3 => spool.write_module_deactivation(7).unwrap(),
+                    _ => {}
+                }
+            }
+            // Warm the same path before each mapping change, then revisit it.
+            for path in [&[3, 2, 1][..], &[3, 2, 1], &[2, 1], &[4, 2, 1], &[3, 2, 1]] {
+                reference.paths.fill_with(CachedPath::default);
+                let frames = path.iter().copied().map(frame);
+                let actual = cached
+                    .write_sample_frames(time, 7, 7, frames.clone())
+                    .unwrap();
+                let expected = reference.write_sample_frames(time, 7, 7, frames).unwrap();
+                assert_eq!(actual, expected);
+                time += 1;
+            }
+        }
+        assert_eq!(cached.into_inner(), reference.into_inner());
+    }
+
+    #[test]
+    fn cached_addresses_match_resolved_frames_across_remaps() {
+        let mut cached = writer();
+        let mut reference = writer();
+        let mut modules = ModuleTable::default();
+        let mut baseline = ModuleTable::default();
+        let mut time = 0;
+        for path in [Some("/first"), Some("/second"), None] {
+            for (table, spool) in [(&mut modules, &mut cached), (&mut baseline, &mut reference)] {
+                if let Some(path) = path {
+                    table
+                        .intern_module(module(7, 1, 10, path, false), spool)
+                        .unwrap();
+                } else {
+                    table.deactivate_process_modules(7, spool, |_| {}).unwrap();
+                }
+            }
+            // Reuse the thread and addresses across processes. The third visit hits the cache.
+            for pid in [7, 7, 7, 8, 7] {
+                let addresses = [(3, FrameMode::User), (0, FrameMode::TruncatedStackMarker)];
+                let actual = cached
+                    .write_sample_addresses(time, pid, 7, addresses.into_iter(), &mut modules)
+                    .unwrap();
+                let frames = [
+                    baseline.resolve_frame(pid, 3, FrameMode::User),
+                    FrameRecord::truncated_stack_marker(),
+                ];
+                reference.paths.fill_with(CachedPath::default);
+                let expected = reference.write_sample_frames(time, pid, 7, frames).unwrap();
+                assert_eq!(actual, expected);
+                time += 1;
+            }
+        }
+        assert_eq!(cached.into_inner(), reference.into_inner());
     }
 
     fn frame(abs_ip: u64) -> FrameRecord {
@@ -2109,174 +2181,6 @@ mod tests {
         path.push(format!("stackpulse-{name}-{}.spool", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
-    }
-
-    #[test]
-    fn bounded_writer_caches_preserve_samples_in_all_readers() {
-        let dir = crate::test_support::TempDir::new("bounded-writer-caches");
-        let path = dir.path().join("profile.spool");
-        let mut writer = PerfSpoolWriter::create(&path, 123, 10).unwrap();
-        writer
-            .write_module(&module(7, 0, u64::MAX, "/pinned", false))
-            .unwrap();
-        // Each sample adds three stack nodes and one entry to each frame cache.
-        // Revisit earlier addresses after every cache has been cleared.
-        let unique_samples = MAX_STACK_CACHE_ENTRIES / 3 + 1;
-        let sample_count = unique_samples + 16;
-        let frames = |index: usize| {
-            let address = (index % unique_samples + 1) as u64;
-            [
-                FrameRecord {
-                    module_id: Some(0),
-                    ..frame(address)
-                },
-                frame(address),
-                kernel_frame(address),
-            ]
-        };
-        let timestamp = |index: usize| (index as u64 ^ 1) * 1_000;
-        let thread = |index: usize| (index % (MAX_THREAD_CACHE_ENTRIES + 1) + 1) as u64;
-        for index in 0..sample_count {
-            writer
-                .write_sample_frames(timestamp(index), 7, thread(index), frames(index))
-                .unwrap();
-            assert!(writer.pinned_frame_cache.len() <= MAX_FRAME_CACHE_ENTRIES);
-            assert!(writer.unpinned_frame_cache.len() <= MAX_FRAME_CACHE_ENTRIES);
-            assert!(writer.kernel_frame_cache.len() <= MAX_FRAME_CACHE_ENTRIES);
-            assert!(writer.stack_cache.len() <= MAX_STACK_CACHE_ENTRIES);
-            assert!(writer.thread_cache.len() <= MAX_THREAD_CACHE_ENTRIES);
-        }
-        assert!(writer.next_frame_id as usize > 3 * MAX_FRAME_CACHE_ENTRIES);
-        assert!(writer.next_stack_id as usize > MAX_STACK_CACHE_ENTRIES);
-        assert!(writer.next_thread_id as usize > MAX_THREAD_CACHE_ENTRIES);
-        writer.flush().unwrap();
-        drop(writer);
-
-        let check = |index: usize, sample: Sample<'_>| {
-            assert_eq!(sample.sample().timestamp_ns, timestamp(index));
-            assert_eq!(sample.pid().get(), 7);
-            assert_eq!(sample.tid().get() as u64, thread(index));
-            assert!(sample.stack().raw_frames().copied().eq(frames(index)));
-        };
-        let snapshot = Snapshot::open(&path).unwrap();
-        assert_eq!(snapshot.raw_samples().len(), sample_count);
-        for (index, sample) in snapshot.samples().enumerate() {
-            check(index, sample);
-        }
-        for replay in [
-            Replay::open(&path).unwrap(),
-            Replay::from_opened(
-                open_spool_with_range_limit(&path, SampleStorage::Replay, 0).unwrap(),
-            ),
-        ] {
-            assert_eq!(replay.sample_count(), sample_count);
-            for (index, sample) in replay.samples().enumerate() {
-                check(index, sample);
-            }
-        }
-        let mut tail = Tail::open(&path).unwrap();
-        let mut index = 0;
-        loop {
-            let batch = tail.poll().unwrap();
-            for sample in batch.samples() {
-                check(index, sample);
-                index += 1;
-            }
-            if !batch.has_more() {
-                break;
-            }
-        }
-        assert_eq!(index, sample_count);
-    }
-
-    #[test]
-    fn writer_reuses_cache_hits_at_capacity() {
-        let mut writer = PerfSpoolWriter::from_writer(io::sink(), 0, 0).unwrap();
-        for address in 0..MAX_FRAME_CACHE_ENTRIES as u64 {
-            writer.intern_frame(&frame(address)).unwrap();
-            writer.intern_frame(&kernel_frame(address)).unwrap();
-            writer
-                .intern_frame(&FrameRecord {
-                    module_id: Some(0),
-                    ..frame(address)
-                })
-                .unwrap();
-        }
-        writer
-            .intern_stack(std::iter::repeat_n(frame(0), MAX_STACK_CACHE_ENTRIES))
-            .unwrap();
-        for thread in 1..=MAX_THREAD_CACHE_ENTRIES as u64 {
-            writer.intern_thread(7, thread).unwrap();
-        }
-        let ids = (
-            writer.next_frame_id,
-            writer.next_stack_id,
-            writer.next_thread_id,
-        );
-        for timestamp in 0..10 {
-            assert_eq!(
-                writer
-                    .write_sample_frames(timestamp, 7, 1, [frame(0); 4])
-                    .unwrap(),
-                Some(3)
-            );
-            writer.intern_frame(&kernel_frame(0)).unwrap();
-            writer
-                .intern_frame(&FrameRecord {
-                    module_id: Some(0),
-                    ..frame(0)
-                })
-                .unwrap();
-        }
-        assert_eq!(
-            ids,
-            (
-                writer.next_frame_id,
-                writer.next_stack_id,
-                writer.next_thread_id
-            )
-        );
-        assert_eq!(writer.pinned_frame_cache.len(), MAX_FRAME_CACHE_ENTRIES);
-        assert_eq!(writer.unpinned_frame_cache.len(), MAX_FRAME_CACHE_ENTRIES);
-        assert_eq!(writer.kernel_frame_cache.len(), MAX_FRAME_CACHE_ENTRIES);
-        assert_eq!(writer.stack_cache.len(), MAX_STACK_CACHE_ENTRIES);
-        assert_eq!(writer.thread_cache.len(), MAX_THREAD_CACHE_ENTRIES);
-    }
-
-    #[test]
-    fn writer_ids_do_not_wrap_after_cache_eviction() {
-        let mut writer = writer();
-        writer.next_frame_id = NONE_U32 - 1;
-        writer.next_stack_id = NONE_U32 - 1;
-        writer.next_thread_id = NONE_U32 - 1;
-        assert_eq!(
-            writer.write_sample_frames(1, 7, 11, [frame(1)]).unwrap(),
-            Some(NONE_U32 - 1)
-        );
-        assert_eq!(
-            writer.write_sample_frames(2, 7, 11, [frame(1)]).unwrap(),
-            Some(NONE_U32 - 1)
-        );
-        let position = writer.position();
-        writer.stack_cache.clear();
-        writer.thread_cache.clear();
-        assert_eq!(
-            writer.intern_stack([frame(1)]).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            writer.intern_thread(7, 11).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        writer.unpinned_frame_cache.clear();
-        assert_eq!(
-            writer.intern_frame(&frame(1)).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(writer.position(), position);
-        assert_eq!(writer.next_frame_id, NONE_U32);
-        assert_eq!(writer.next_stack_id, NONE_U32);
-        assert_eq!(writer.next_thread_id, NONE_U32);
     }
 
     #[test]
@@ -4325,12 +4229,6 @@ mod output_tests {
                 .unwrap_err();
             assert_eq!(error.to_string(), "sink failed");
             assert_eq!(writer.last_timestamp_ns, 0);
-            assert_eq!(
-                writer.next_frame_id as usize,
-                writer.unpinned_frame_cache.len()
-            );
-            assert_eq!(writer.next_stack_id as usize, writer.stack_cache.len());
-            assert_eq!(writer.next_thread_id as usize, writer.thread_cache.len());
             assert!(writer.write_sample_frames(1, 7, 11, [frame]).is_err());
             assert_eq!(writer.position() as usize, header_len + budget);
             assert_eq!(

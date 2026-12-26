@@ -26,13 +26,24 @@ pub(crate) fn parse_iter(
 ) -> impl Iterator<Item = Region<'_>> + '_ {
     maps.as_ref()
         .split(|&byte| byte == b'\n')
-        .filter_map(parse_line)
+        .filter_map(|line| parse_line(line, false))
 }
 
-fn parse_line(line: &(impl AsRef<[u8]> + ?Sized)) -> Option<Region<'_>> {
-    let mut rest = line.as_ref();
+pub(crate) fn executable_regions(
+    maps: &(impl AsRef<[u8]> + ?Sized),
+) -> impl Iterator<Item = Region<'_>> + '_ {
+    maps.as_ref()
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| parse_line(line, true))
+}
+
+fn parse_line(mut rest: &[u8], executable_only: bool) -> Option<Region<'_>> {
     let range = next_field(&mut rest)?;
     let perms = next_field(&mut rest)?;
+    let is_executable = perms.as_bytes().get(2).copied() == Some(b'x');
+    if executable_only && !is_executable {
+        return None;
+    }
     let offset = next_field(&mut rest)?;
     let device = next_field(&mut rest)?;
     let inode = next_field(&mut rest)?;
@@ -50,7 +61,7 @@ fn parse_line(line: &(impl AsRef<[u8]> + ?Sized)) -> Option<Region<'_>> {
     let device_minor = u32::from_str_radix(device_minor, 16).ok()?;
     Some(Region {
         address: start..end,
-        is_executable: perms.as_bytes().get(2).copied() == Some(b'x'),
+        is_executable,
         file_offset,
         inode,
         device_major,
@@ -78,9 +89,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn executable_regions_match_filtered_maps() {
+        let maps = b"10-20 r--p 0 01:02 1 /data\n20-30 r-xp 0 00:01 2 /a \xff\n\
+                     30-40 rwxp 0 00:00 0\n40-50 r-xp bad zz 1 /broken\n50-60 ---p 0 00:00 0";
+        let expected = parse_iter(maps).filter(|region| region.is_executable);
+        assert!(executable_regions(maps).eq(expected));
+    }
+
+    #[test]
     fn preserves_non_utf8_mapping_paths() {
         let line = b"00400000-0040c000 r-xp 00000000 08:02 42 /tmp/\xff library.so";
-        let region = parse_line(line).unwrap();
+        let region = parse_iter(line).next().unwrap();
         assert_eq!(region.path.as_os_str().as_bytes(), b"/tmp/\xff library.so");
     }
 
@@ -140,11 +159,11 @@ mod tests {
     fn preserves_path_suffixes_verbatim() {
         let line =
             "7f1234560000-7f1234570000 r-xp 00001000 08:01 12345 /tmp/a path/lib.so (deleted)";
-        let region = parse_line(line).unwrap();
+        let region = parse_iter(line).next().unwrap();
         assert_eq!(region.path, Path::new("/tmp/a path/lib.so (deleted)"));
 
         let line = "7f1234560000-7f1234570000 r-xp 00001000 08:01 12345 /tmp/trailing-space \t";
-        let region = parse_line(line).unwrap();
+        let region = parse_iter(line).next().unwrap();
         assert_eq!(region.path, Path::new("/tmp/trailing-space \t"));
     }
 

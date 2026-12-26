@@ -14,7 +14,7 @@ use perf_event_open::count::Counter;
 use perf_event_open::event::hw::Hardware;
 use perf_event_open::event::sw::Software;
 use perf_event_open::event::Event as PerfOpenEvent;
-use perf_event_open::sample::record::{Priv, Record, RecordId, UnsafeParser};
+use perf_event_open::sample::record::{Parser, Priv, Record, RecordId};
 use perf_event_open_sys::bindings as sys;
 
 use super::aligned_bytes::{is_u64_aligned, AlignedBytes};
@@ -49,6 +49,19 @@ pub struct PerfFrequencyLimit {
     pub requested_frequency: u64,
     /// Current `/proc/sys/kernel/perf_event_max_sample_rate` cap.
     pub max_frequency: u64,
+}
+
+pub(super) fn check_frequency(requested_frequency: u64, max_rate: Option<u64>) -> io::Result<()> {
+    if let Some(max_frequency) = max_rate.filter(|&max| requested_frequency > max) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            PerfFrequencyLimit {
+                requested_frequency,
+                max_frequency,
+            },
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Copy, Clone, PartialEq, Debug, Default)]
@@ -148,8 +161,8 @@ impl PerfRecordLayout {
         opts.stat_format.lost_records = true;
     }
 
-    fn parser(self) -> UnsafeParser {
-        UnsafeParser {
+    fn parser(self) -> Parser {
+        Parser {
             sample_id_all: true,
             sample_type: sample_type_bits(
                 self.callchain,
@@ -200,7 +213,6 @@ impl PerfOptions {
         self.align_stack_size()?;
         let plan = self.ring_plan()?;
         let parser = Arc::new(self.record_parser());
-        self.validate()?;
         let (opened, ring) = open_ring_with_fallback(
             plan.requested_exp,
             plan.fallback_exp,
@@ -239,7 +251,6 @@ impl PerfOptions {
     }
 
     fn open_counter(&self) -> io::Result<OpenedCounter> {
-        self.validate()?;
         let plan = self.ring_plan()?;
         self.open_counter_with_page_exp(plan.requested_exp)
     }
@@ -266,6 +277,11 @@ impl PerfOptions {
             }
             Err(err) => Err(err),
         };
+        // The kernel can lower the limit between opens. Recheck it only
+        // after all errno-based fallbacks have failed.
+        if matches!(&opened, Err(err) if err.raw_os_error() == Some(libc::EINVAL)) {
+            check_frequency(self.frequency, crate::record::max_sample_rate().ok())?;
+        }
         // Every errno-based fallback has run; explain a pre-6.0 kernel's
         // EINVAL, then name the target for the caller.
         opened.map_err(|err| {
@@ -275,22 +291,6 @@ impl PerfOptions {
                 classify_open_error(err, lost_format_supported),
             )
         })
-    }
-
-    fn validate(&self) -> io::Result<()> {
-        if let Some(max_rate) = crate::record::max_sample_rate()
-            .ok()
-            .filter(|&r| self.frequency > r)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                PerfFrequencyLimit {
-                    requested_frequency: self.frequency,
-                    max_frequency: max_rate,
-                },
-            ));
-        }
-        Ok(())
     }
 
     fn open_counter_once(&self, opts: &Opts) -> io::Result<(Counter, bool)> {
@@ -361,7 +361,7 @@ impl PerfOptions {
         opts
     }
 
-    fn record_parser(&self) -> UnsafeParser {
+    fn record_parser(&self) -> Parser {
         self.record_layout().parser()
     }
 }
@@ -369,7 +369,7 @@ impl PerfOptions {
 pub(super) struct OutputRing {
     perf: Perf,
     ring: RingBuffer,
-    parser: Arc<UnsafeParser>,
+    parser: Arc<Parser>,
 }
 
 impl OutputRing {
@@ -755,7 +755,7 @@ impl Perf {
 
 pub(super) struct EventDrain<'a> {
     ring: &'a mut RingBuffer,
-    parser: &'a Arc<UnsafeParser>,
+    parser: &'a Arc<Parser>,
     end: u64,
 }
 
@@ -831,10 +831,11 @@ pub(super) struct RingSample {
     layout: SampleRecordLayout,
 }
 
+// The perf header bounds the whole record, including every slice end, to u16.
 struct SampleRecordLayout {
-    user_regs: Option<Range<usize>>,
-    user_stack: Option<Range<usize>>,
-    call_chain: Option<Range<usize>>,
+    user_regs: Option<Range<u16>>,
+    user_stack: Option<Range<u16>>,
+    call_chain: Option<Range<u16>>,
 }
 
 impl SampleRecordLayout {
@@ -859,7 +860,7 @@ impl SampleRecordLayout {
         [&self.user_regs, &self.user_stack, &self.call_chain]
             .into_iter()
             .flatten()
-            .map(|range| range.end)
+            .map(|range| usize::from(range.end))
             .max()
             .unwrap_or(0)
     }
@@ -867,16 +868,16 @@ impl SampleRecordLayout {
     fn sample<'a>(&self, bytes: &'a [u8]) -> Option<RingSampleRef<'a>> {
         Some(RingSampleRef {
             user_regs: match &self.user_regs {
-                Some(range) => Some(u64_slice(bytes.get(range.clone())?)?),
+                Some(range) => Some(u64_slice(record_slice(bytes, range)?)?),
                 None => None,
             },
             user_stack: match &self.user_stack {
-                Some(range) => Some(bytes.get(range.clone())?),
+                Some(range) => Some(record_slice(bytes, range)?),
                 None => None,
             },
             call_chain: match &self.call_chain {
                 Some(range) => Some(CallChainRef {
-                    addresses: u64_slice(bytes.get(range.clone())?)?,
+                    addresses: u64_slice(record_slice(bytes, range)?)?,
                 }),
                 None => None,
             },
@@ -928,11 +929,15 @@ pub(super) struct RingSampleRef<'a> {
     pub(super) call_chain: Option<CallChainRef<'a>>,
 }
 
-fn slice_byte_range<T>(bytes: &[u8], slice: &[T]) -> Option<Range<usize>> {
+fn slice_byte_range<T>(bytes: &[u8], slice: &[T]) -> Option<Range<u16>> {
     let start = (slice.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)?;
     let end = start.checked_add(size_of_val(slice))?;
     bytes.get(start..end)?;
-    Some(start..end)
+    Some(u16::try_from(start).ok()?..u16::try_from(end).ok()?)
+}
+
+fn record_slice<'a>(bytes: &'a [u8], range: &Range<u16>) -> Option<&'a [u8]> {
+    bytes.get(usize::from(range.start)..usize::from(range.end))
 }
 
 fn u64_slice(bytes: &[u8]) -> Option<&[u64]> {
@@ -1093,7 +1098,7 @@ impl PerfRecordHeader {
     }
 }
 
-fn parse_aligned_event_record(bytes: &[u8], parser: &UnsafeParser) -> Option<(Priv, Record)> {
+fn parse_aligned_event_record(bytes: &[u8], parser: &Parser) -> Option<(Priv, Record)> {
     if !is_u64_aligned(bytes) || !PerfRecordHeader::from_bytes(bytes)?.matches_len(bytes) {
         return None;
     }
@@ -1104,7 +1109,7 @@ fn parse_aligned_event_record(bytes: &[u8], parser: &UnsafeParser) -> Option<(Pr
     Some((privilege, record))
 }
 
-fn parse_event_record_bytes(bytes: &[u8], parser: &UnsafeParser) -> Option<(Priv, Record)> {
+fn parse_event_record_bytes(bytes: &[u8], parser: &Parser) -> Option<(Priv, Record)> {
     if is_u64_aligned(bytes) {
         return parse_aligned_event_record(bytes, parser);
     }
@@ -1114,7 +1119,7 @@ fn parse_event_record_bytes(bytes: &[u8], parser: &UnsafeParser) -> Option<(Priv
 
 fn parse_sample_record<'a>(
     bytes: &'a [u8],
-    parser: &perf_event_open::sample::record::UnsafeParser,
+    parser: &Parser,
 ) -> Option<(Priv, SampleRecordRef<'a>)> {
     if !is_u64_aligned(bytes) {
         return None;
@@ -1189,7 +1194,7 @@ fn parse_common_sample_fields<'a>(
 
 fn parse_stack_sample_fields<'a>(
     sample_type: u64,
-    parser: &perf_event_open::sample::record::UnsafeParser,
+    parser: &Parser,
     cursor: &mut ByteCursor<'a>,
     sample: &mut SampleRecordRef<'a>,
 ) -> Option<()> {
@@ -1205,7 +1210,7 @@ fn parse_stack_sample_fields<'a>(
 
 fn parse_user_regs_sample<'a>(
     sample_type: u64,
-    parser: &perf_event_open::sample::record::UnsafeParser,
+    parser: &Parser,
     cursor: &mut ByteCursor<'a>,
     sample: &mut SampleRecordRef<'a>,
 ) -> Option<()> {
@@ -1270,7 +1275,7 @@ fn is_callchain_marker(address: u64) -> bool {
 
 #[cfg(any(test, feature = "bench-support"))]
 pub(super) struct BenchSampleBatch {
-    parser: Arc<perf_event_open::sample::record::UnsafeParser>,
+    parser: Arc<Parser>,
     records: Vec<AlignedBytes>,
     event_bytes: usize,
     frames_per_sample: usize,
@@ -1292,7 +1297,7 @@ pub(super) struct BenchSampleBatchSpec {
 #[cfg(any(test, feature = "bench-support"))]
 impl BenchSampleBatch {
     pub(super) fn new(spec: BenchSampleBatchSpec) -> Self {
-        let parser = Arc::new(perf_event_open::sample::record::UnsafeParser {
+        let parser = Arc::new(Parser {
             sample_id_all: false,
             sample_type: sample_type_bits(true, true, true),
             read_format: 0,
@@ -1592,8 +1597,8 @@ mod tests {
         }
     }
 
-    fn stack_sample_parser(user_regs: usize) -> UnsafeParser {
-        UnsafeParser {
+    fn stack_sample_parser(user_regs: usize) -> Parser {
+        Parser {
             sample_id_all: false,
             sample_type: sample_type_bits(true, true, true),
             read_format: 0,
@@ -1624,6 +1629,17 @@ mod tests {
         })
         .expect("read ring sample")
         .expect("ring sample")
+    }
+
+    #[test]
+    fn sample_offsets_preserve_the_last_byte_of_a_maximum_size_record() {
+        let end = usize::from(u16::MAX);
+        let mut bytes = vec![0_u8; end + 1];
+        bytes[end - 1] = 1;
+        let last = &bytes[end - 1..end];
+        let range = slice_byte_range(&bytes[..end], last).unwrap();
+        assert_eq!(record_slice(&bytes[..end], &range), Some(last));
+        assert!(slice_byte_range(&bytes, &bytes[end..]).is_none());
     }
 
     #[test]
@@ -2009,7 +2025,7 @@ mod tests {
     }
 
     #[test]
-    fn configured_record_layout_matches_the_unsafe_parser() {
+    fn configured_record_layout_matches_the_parser() {
         for (callchain, reg_mask, stack_size) in [
             (false, 0, 0),
             (true, 0, 0),
