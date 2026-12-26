@@ -400,6 +400,49 @@ fn build_env(env_vars: &[(OsString, OsString)]) -> io::Result<Vec<CString>> {
         .collect()
 }
 
+/// A running or reaped child owned by the caller.
+pub type Child = RunningProcess;
+
+/// Supported launch inputs for a child that waits before exec.
+///
+/// As with `std::process::Command`, the child starts with the default
+/// `SIGPIPE` disposition and inherits the calling thread's signal mask.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    program: OsString,
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+}
+
+impl Launch {
+    /// Select the executable, resolved using the child's PATH.
+    pub fn new(program: impl Into<OsString>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            env: Vec::new(),
+        }
+    }
+    /// Append one argument.
+    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+    /// Append arguments without shell expansion.
+    pub fn args(mut self, args: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+    /// Override an inherited environment variable.
+    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+    pub(crate) fn suspend(self) -> crate::Result<SuspendedLaunchedProcess> {
+        SuspendedLaunchedProcess::launch_in_suspended_state(&self.program, &self.args, &self.env)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,14 +514,11 @@ mod tests {
 
     #[test]
     fn suspended_launch_runs_command_with_environment_overrides() {
-        let command = current_test_binary();
-        let args = ignored_test_args(ENV_HELPER);
-        let launched = SuspendedLaunchedProcess::launch_in_suspended_state(
-            command.as_os_str(),
-            &args,
-            &[(OsString::from("STACKPULSE_TEST_ENV"), OsString::from("ok"))],
-        )
-        .expect("launch suspended child");
+        let launched = Launch::new(current_test_binary())
+            .args(ignored_test_args(ENV_HELPER))
+            .env("STACKPULSE_TEST_ENV", "ok")
+            .suspend()
+            .expect("launch suspended child");
 
         let mut running = launched.unsuspend_and_run().expect("resume child");
         let status = running.wait().expect("wait child");
@@ -524,7 +564,8 @@ mod tests {
     #[test]
     fn repeated_wait_preserves_status_and_identity() {
         let mut child = Launch::new("/bin/sh")
-            .args(["-c", "exit 7"])
+            .arg("-c")
+            .arg("exit 7")
             .suspend()
             .unwrap()
             .unsuspend_and_run()
@@ -664,48 +705,5 @@ mod tests {
             .expect("wait for child PATH executable");
 
         assert_eq!(status.code(), Some(7));
-    }
-}
-
-/// A running or reaped child owned by the caller.
-pub type Child = RunningProcess;
-
-/// Supported launch inputs for a child that waits before exec.
-///
-/// As with `std::process::Command`, the child starts with the default
-/// `SIGPIPE` disposition and inherits the calling thread's signal mask.
-#[derive(Clone, Debug)]
-pub struct Launch {
-    program: OsString,
-    args: Vec<OsString>,
-    env: Vec<(OsString, OsString)>,
-}
-
-impl Launch {
-    /// Select the executable, resolved using the child's PATH.
-    pub fn new(program: impl Into<OsString>) -> Self {
-        Self {
-            program: program.into(),
-            args: Vec::new(),
-            env: Vec::new(),
-        }
-    }
-    /// Append one argument.
-    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
-        self.args.push(arg.into());
-        self
-    }
-    /// Append arguments without shell expansion.
-    pub fn args(mut self, args: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
-        self.args.extend(args.into_iter().map(Into::into));
-        self
-    }
-    /// Override an inherited environment variable.
-    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
-        self.env.push((key.into(), value.into()));
-        self
-    }
-    pub(crate) fn suspend(self) -> crate::Result<SuspendedLaunchedProcess> {
-        SuspendedLaunchedProcess::launch_in_suspended_state(&self.program, &self.args, &self.env)
     }
 }
