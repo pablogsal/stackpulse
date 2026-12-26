@@ -86,6 +86,10 @@ pub(super) struct JitRegistry {
 }
 
 impl JitRegistry {
+    pub(super) fn has_frames(&self) -> bool {
+        !self.code_ranges.is_empty()
+    }
+
     pub(super) fn mappings_changed(&mut self) {
         self.mappings_changed = true;
     }
