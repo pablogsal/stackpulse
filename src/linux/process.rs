@@ -514,14 +514,11 @@ mod tests {
 
     #[test]
     fn suspended_launch_runs_command_with_environment_overrides() {
-        let command = current_test_binary();
-        let args = ignored_test_args(ENV_HELPER);
-        let launched = SuspendedLaunchedProcess::launch_in_suspended_state(
-            command.as_os_str(),
-            &args,
-            &[(OsString::from("STACKPULSE_TEST_ENV"), OsString::from("ok"))],
-        )
-        .expect("launch suspended child");
+        let launched = Launch::new(current_test_binary())
+            .args(ignored_test_args(ENV_HELPER))
+            .env("STACKPULSE_TEST_ENV", "ok")
+            .suspend()
+            .expect("launch suspended child");
 
         let mut running = launched.unsuspend_and_run().expect("resume child");
         let status = running.wait().expect("wait child");
@@ -567,7 +564,8 @@ mod tests {
     #[test]
     fn repeated_wait_preserves_status_and_identity() {
         let mut child = Launch::new("/bin/sh")
-            .args(["-c", "exit 7"])
+            .arg("-c")
+            .arg("exit 7")
             .suspend()
             .unwrap()
             .unsuspend_and_run()
