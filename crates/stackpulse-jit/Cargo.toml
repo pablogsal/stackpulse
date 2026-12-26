@@ -1,6 +1,6 @@
 [package]
 name = "stackpulse-jit"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.88"
 description = "Linux GDB JIT registry discovery, symbols, and unwind data"
@@ -18,7 +18,7 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 workspace = true
 
 [dependencies]
-framehop = { package = "framehop-stackpulse", path = "../framehop-stackpulse", version = "0.17.2", default-features = false, features = ["std"] }
+framehop = { package = "framehop-stackpulse", path = "../framehop-stackpulse", version = "0.17.3", default-features = false, features = ["std"] }
 gimli = { version = "0.34", default-features = false, features = ["read"] }
 goblin = "0.10"
 libc = "0.2"

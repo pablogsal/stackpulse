@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.12.4 - 2026-12-26
+
+### Changed
+
+- Reuse common caller frames and decode live spool records in one pass.
+- Reduce work when reading process mappings, opening perf counters and unwinding x86-64 stacks.
+- Reuse JIT descriptor lookups across mappings of the same image. Index recorded JIT symbol ranges and share names across frames.
+- Limit initial symbolizer allocations when a live reader has already seen many frames.
+- Use `framehop-stackpulse` 0.17.3, `stackpulse-jit` 0.1.2 and `wholesym-stackpulse` 0.2.0. The built-in symbolizer now uses `ruzstd` 0.9.1 for compressed debug information.
+
 ## 0.12.3 - 2026-10-07
 
 ### Fixed
