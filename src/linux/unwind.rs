@@ -32,6 +32,10 @@ pub(super) struct ProcessUnwinder {
 }
 
 impl ProcessUnwinder {
+    pub(super) fn has_jit_frames(&self) -> bool {
+        self.jit.has_frames()
+    }
+
     /// Refresh live runtime metadata before unwinding a captured sample.
     /// Polling and retry deadlines are enforced by the runtime registry.
     /// Target-memory failures are best-effort; spool write failures propagate.
