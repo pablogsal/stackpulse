@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.12.5 - 2026-12-26
+
+### Changed
+
+- Skip hash lookups when a stack node immediately follows its parent in the spool. Stack IDs and the spool format stay the same.
+
 ## 0.12.4 - 2026-12-26
 
 ### Changed
