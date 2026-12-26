@@ -95,7 +95,10 @@ pub(crate) struct PerfSpoolWriter<W: Write> {
     kernel_frame_cache: FxHashMap<(u64, u64), u32>,
     kernel_module_ids: FxHashSet<u32>,
     next_frame_id: u32,
-    stack_cache: FxHashMap<(u32, u32), u32>,
+    // Entry i holds the frame ID when node i extends node i - 1.
+    // For other parents it holds NONE_U32 and branches stores the edge.
+    consecutive: Vec<u32>,
+    branches: FxHashMap<(u32, u32), u32>,
     paths: [CachedPath; 128],
     thread_cache: FxHashMap<(i32, u64), u32>,
 }
@@ -165,7 +168,8 @@ impl<W: Write> PerfSpoolWriter<W> {
             kernel_frame_cache: FxHashMap::default(),
             kernel_module_ids: FxHashSet::default(),
             next_frame_id: 0,
-            stack_cache: FxHashMap::default(),
+            consecutive: Vec::new(),
+            branches: FxHashMap::default(),
             paths: std::array::from_fn(|_| CachedPath::default()),
             thread_cache: FxHashMap::default(),
             last_timestamp_ns: 0,
@@ -388,6 +392,35 @@ impl<W: Write> PerfSpoolWriter<W> {
         Ok(id)
     }
 
+    fn intern_child(&mut self, prefix: u32, frame_id: u32) -> io::Result<u32> {
+        // The first root follows NONE_U32. A newly issued ID has no children.
+        let child = prefix.wrapping_add(1);
+        let next = self.consecutive.len();
+        let branch = if child as usize == next {
+            None
+        } else if self.consecutive[child as usize] == frame_id {
+            return Ok(child);
+        } else {
+            match self.branches.entry((prefix, frame_id)) {
+                Entry::Occupied(entry) => return Ok(*entry.get()),
+                Entry::Vacant(entry) => Some(entry),
+            }
+        };
+
+        let id = next_spool_id(next, "stack")?;
+        self.writer.write_record(
+            REC_STACK,
+            (u64::from(id), u64::from(prefix), u64::from(frame_id)),
+        )?;
+        if let Some(entry) = branch {
+            self.consecutive.push(NONE_U32);
+            entry.insert(id);
+        } else {
+            self.consecutive.push(frame_id);
+        }
+        Ok(id)
+    }
+
     fn intern_stack<F: Copy>(
         &mut self,
         thread_id: u64,
@@ -419,19 +452,7 @@ impl<W: Write> PerfSpoolWriter<W> {
         for input in frames {
             let frame = resolve(input);
             let frame_id = self.intern_frame(&frame)?;
-            let next_stack_id = self.stack_cache.len();
-            prefix = match self.stack_cache.entry((prefix, frame_id)) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    let stack_id = next_spool_id(next_stack_id, "stack")?;
-                    self.writer.write_record(
-                        REC_STACK,
-                        (u64::from(stack_id), u64::from(prefix), u64::from(frame_id)),
-                    )?;
-                    entry.insert(stack_id);
-                    stack_id
-                }
-            };
+            prefix = self.intern_child(prefix, frame_id)?;
             if remember && self.paths[slot].frames.len() < MAX_CACHED_DEPTH {
                 self.paths[slot].frames.push((key(input), prefix));
             }
@@ -2078,10 +2099,35 @@ mod tests {
             kernel_frame_cache: FxHashMap::default(),
             kernel_module_ids: FxHashSet::default(),
             next_frame_id: 0,
-            stack_cache: FxHashMap::default(),
+            consecutive: Vec::new(),
+            branches: FxHashMap::default(),
             paths: std::array::from_fn(|_| CachedPath::default()),
             thread_cache: FxHashMap::default(),
         }
+    }
+
+    #[test]
+    fn consecutive_children_and_branches_share_one_id_sequence() {
+        let mut spool = writer();
+        let edges = [
+            (NONE_U32, 7),
+            (0, 8),
+            (1, 9),
+            (0, 9),
+            (3, 8),
+            (NONE_U32, 8),
+            (1, 8),
+            (2, 8),
+            (7, 7),
+        ];
+        for (id, (parent, frame)) in edges.into_iter().enumerate() {
+            assert_eq!(spool.intern_child(parent, frame).unwrap() as usize, id);
+        }
+        for (id, (parent, frame)) in edges.into_iter().enumerate().rev() {
+            assert_eq!(spool.intern_child(parent, frame).unwrap() as usize, id);
+        }
+        assert_eq!(spool.consecutive.len(), edges.len());
+        assert_eq!(spool.branches.len(), 4);
     }
 
     #[test]
