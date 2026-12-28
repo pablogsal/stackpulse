@@ -596,7 +596,7 @@ dependencies = [
  "gimli 0.34.1",
  "itertools 0.15.0",
  "macho-unwind-info",
- "object",
+ "object 0.41.1",
  "pe-unwind-info",
 ]
 
@@ -1288,6 +1288,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.41.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
+dependencies = [
+ "flate2",
+ "memchr",
+ "ruzstd",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1837,7 +1848,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f060615f0aa3df8a0d5cdd63908db57d2270870af4439844dc8388be86b1fc8f"
 dependencies = [
  "debugid",
- "object",
+ "object 0.40.0",
  "samply-debugid-stackpulse",
  "uuid",
 ]
@@ -1862,7 +1873,7 @@ dependencies = [
  "memchr",
  "msvc-demangler",
  "nom",
- "object",
+ "object 0.40.0",
  "pdb-addr2line",
  "rangemap",
  "rustc-demangle",
@@ -2039,7 +2050,7 @@ dependencies = [
  "memmap2",
  "mio",
  "nix",
- "object",
+ "object 0.41.1",
  "perf-event-open",
  "perf-event-open-sys",
  "rustc-hash",
